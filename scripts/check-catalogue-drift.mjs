@@ -26,24 +26,62 @@ const MAX_BUFFER = 64 * 1024 * 1024;
 /** Lines of the verification output that go into the report. */
 const VERIFY_LINES = 60;
 
+/** How often an address is tried before the check gives up. */
+const ATTEMPTS = 4;
+
+/** Pause before the second attempt in milliseconds. Each further pause is twice as long. */
+const RETRY_DELAY_MS = 5000;
+
 /**
- * Downloads an address.
+ * Downloads an address once.
+ * @param {string} url Address.
+ * @returns {Promise<Buffer>} Body.
+ */
+async function downloadOnce(url)
+{
+    const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS), headers: { "user-agent": "lidpractice-drift-check" } });
+    if (!response.ok)
+    {
+        const error = new Error(`${url} answered with status ${response.status}`);
+        // A client error such as 404 will not go away by asking again, a server error or a rate limit may.
+        error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429;
+        throw error;
+    }
+    const body = Buffer.from(await response.arrayBuffer());
+    if (body.length > MAX_PDF_BYTES)
+    {
+        const error = new Error(`${url} is larger than ${MAX_PDF_BYTES} bytes`);
+        error.permanent = true;
+        throw error;
+    }
+    return body;
+}
+
+/**
+ * Downloads an address. A dropped connection or a server error is tried again a few times, because the BAMF
+ * server resets connections now and then. An answer that will not change, such as 404, fails at once.
  * @param {string} url Address.
  * @returns {Promise<Buffer>} Body.
  */
 async function download(url)
 {
-    const response = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS), headers: { "user-agent": "lidpractice-drift-check" } });
-    if (!response.ok)
+    for (let attempt = 1; ; attempt++)
     {
-        throw new Error(`${url} answered with status ${response.status}`);
+        try
+        {
+            return await downloadOnce(url);
+        }
+        catch (error)
+        {
+            if (error.permanent || attempt >= ATTEMPTS)
+            {
+                throw error;
+            }
+            const delay = RETRY_DELAY_MS * 2 ** (attempt - 1);
+            console.warn(`Attempt ${attempt} of ${ATTEMPTS} for ${url} failed (${error.cause?.code ?? error.message}). Trying again in ${delay / 1000} s.`);
+            await new Promise((resolve) => setTimeout(resolve, delay));
+        }
     }
-    const body = Buffer.from(await response.arrayBuffer());
-    if (body.length > MAX_PDF_BYTES)
-    {
-        throw new Error(`${url} is larger than ${MAX_PDF_BYTES} bytes`);
-    }
-    return body;
 }
 
 /**
